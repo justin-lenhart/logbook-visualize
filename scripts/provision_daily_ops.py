@@ -30,7 +30,7 @@ CUR_MONTH = ("Flight_Date >= strftime('%s', date('now','start of month')) "
 # UTC) and rendered as 'HHMMZ | DD MMM YYYY':
 #   TS_SQL   — data_changed_at: when the Grist DATA last changed (newest
 #              action on a user table). This is the "is this current?" answer.
-#   SYNC_SQL — synced_at: when the 15-minute copy to Metabase last ran.
+#   SYNC_SQL — synced_at: when the once-a-minute copy to Metabase last ran.
 def _stamp_sql(col):
     return (
         f"SELECT COALESCE(strftime('%H%M', {col}, 'unixepoch') || 'Z | ' || "

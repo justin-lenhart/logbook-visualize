@@ -47,15 +47,15 @@ Grist doc (live)                       Metabase container
 /srv/appdata/grist/docs/<docId>.grist  metabase/metabase:latest
         │  read-only                   bound to 100.78.232.7:3000
         │  SQLite online backup        app data: /srv/appdata/metabase/data
-        ▼  (cron, */15)                heap capped at 1 GB
+        ▼  (cron, every min)           heap capped at 1 GB
 /srv/appdata/metabase/db/logbook.db ──► mounted read-only at /logbook
 (plain SQLite: Flights, Trips,         datasource "Logbook" (SQLite)
  Duty_Periods, Aircraft,
  RSR_Metrics only)
 ```
 
-- **`sync-grist.sh`** (cron `*/15`, single crontab line commented
-  `# logbook-visualize sync`) opens the live `.grist` file **read-only**
+- **`sync-grist.sh`** (cron, every minute — a run takes about half a
+  second; single crontab line commented `# logbook-visualize sync`) opens the live `.grist` file **read-only**
   (SQLite URI `mode=ro`) and copies it with the SQLite **Online Backup
   API** — the same mechanism as the `sqlite3` CLI's `.backup` command.
   (The `sqlite3` CLI is not installed on crushbox and installing needs
@@ -64,7 +64,10 @@ Grist doc (live)                       Metabase container
   `_grist_*`/summary tables are dropped **from the copy only**), then
   written into the destination with a second in-place backup so the
   file's inode never changes under the container's bind mount.
-  Log: `/srv/appdata/metabase/sync.log` (self-truncating).
+  Log: `/srv/appdata/metabase/sync.log` (self-truncating). A line is
+  written only when the copy differs from the previous one, or on
+  failure — the heartbeat is the dashboards' **Last Sync** tile, not the
+  log. A lock keeps a manual run and the cron run apart.
 - Grist is **never written to** — no API writes, no schema changes, no
   helper columns were added.
 - Grist formula/rollup values (`Total_Landing`, `Actual_*`,
@@ -89,7 +92,7 @@ All four dashboards end with two freshness tiles (UTC, "HHMMZ | DD MMM YYYY"),
 both stamped into `logbook.db` by `sync-grist.sh` as the `sync_meta` table:
 **Data Last Changed** — the newest Grist action that touched a user table,
 read from the doc's action history (layout-only edits are ignored) — and
-**Last Sync** — when the 15-minute copy last ran. Neither is page-load time.
+**Last Sync** — when the once-a-minute copy last ran. Neither is page-load time.
 
 **Daily Ops** (homepage, 21 data cards + the Last Update tile): career tiles (total / PIC / SIC /
 night / instrument / XC / credit / landings / flights — legacy included),
@@ -187,7 +190,8 @@ python3 scripts/provision_efficiency.py
 python3 scripts/verify_daily_ops.py         # all four write verification-report.md
 python3 scripts/verify_application_ref.py
 python3 scripts/verify_duty_legality.py
-printf '%s\n' '*/15 * * * * /home/crushbox/Developer/logbook-visualize/sync-grist.sh # logbook-visualize sync' | crontab -
+printf '%s\n' '* * * * * /home/crushbox/Developer/logbook-visualize/sync-grist.sh # logbook-visualize sync' | crontab -
+ln -s ~/Developer/logbook-visualize/logbook-refresh ~/.local/bin/logbook-refresh
 ```
 
 All provisioning is idempotent (cards are archived and recreated by name;
@@ -204,7 +208,9 @@ installs needed on crushbox.
 
 The dashboards are embedded into the Grist doc as pages, via Custom-URL
 widgets pointing at the public links in [`embed-urls.md`](embed-urls.md)
-(with `#bordered=false&titled=false` for clean iframes):
+(with `#bordered=false&titled=false&refresh=60` — clean iframes that
+re-run their queries every 60 seconds, so an open page follows the sync
+without a reload):
 
 - Grist page **"Analytics (Metabase)"** → Daily Ops dashboard
 - Grist page **"Application Reference"** → Application Reference dashboard
@@ -220,9 +226,18 @@ pages ever want to compose individual charts widget-by-widget.
 
 ## Operations
 
-- Sync cadence: every 15 min (`crontab -l` → the `# logbook-visualize sync`
-  line). New Grist edits appear in Metabase within 15 min; force with
-  `./sync-grist.sh`.
+- Sync cadence: every minute (`crontab -l` → the `# logbook-visualize sync`
+  line). A Grist edit reaches Metabase within a minute, and an embedded
+  dashboard picks it up on its next 60-second refresh — so about two
+  minutes at worst with the page left open, no clicks.
+- **`logbook-refresh`** (on PATH via `~/.local/bin`) forces a sync now and
+  prints the result: `✓ Metabase synced 20:45:10 EST — 821 flights · 45
+  trips · 137 duty periods · Grist last changed 20:28 (17 min ago)`, or `✗`
+  and the reason with a non-zero exit. From another machine on the tailnet:
+  `ssh crushbox@crushbox /home/crushbox/.local/bin/logbook-refresh`. Use it
+  rather than `./sync-grist.sh`, which reports failure only in the log.
+  Metabase runs with query caching off, so there is nothing to refresh on
+  its side once the file is written.
 - Metabase app data lives in `/srv/appdata/metabase/data` (H2). The
   synced SQLite is `/srv/appdata/metabase/db/logbook.db` — disposable,
   rebuilt every sync.

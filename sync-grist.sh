@@ -15,7 +15,14 @@
 # RSR averages). Airports and all Grist metadata/summary tables are dropped from
 # the copy — never the source.
 #
-# Cron: one line in crushbox's crontab runs this every 15 minutes.
+# Cron: one line in crushbox's crontab runs this every minute (a run takes
+# about half a second). `logbook-refresh` runs it on demand and prints the
+# result. A lock keeps a manual run and the cron run from sharing the temp
+# file.
+#
+# Log: a line is written only when the synced data differs from the previous
+# copy, or on failure — a line per minute would bury both. The heartbeat is
+# sync_meta.synced_at (the dashboards' "Last Sync" tile), not the log.
 set -euo pipefail
 
 GRIST_DOC="/srv/appdata/grist/docs/$(cat /srv/homelab/migration/grist-doc.txt).grist"
@@ -25,6 +32,13 @@ LOG="/srv/appdata/metabase/sync.log"
 TMP="$DEST_DIR/.sync-tmp.db"
 
 mkdir -p "$DEST_DIR"
+# One sync at a time (cron vs. logbook-refresh). Wait rather than skip, so a
+# manual run always returns a copy taken after it was asked for.
+exec 9>"/srv/appdata/metabase/.sync.lock"
+if ! flock -w 30 9; then
+  echo "$(date '+%Y-%m-%d %H:%M:%S') FAIL lock: another sync held the lock for 30 s" >> "$LOG"
+  exit 1
+fi
 # Keep the log from growing forever: truncate when > 200 lines.
 if [ -f "$LOG" ] && [ "$(wc -l < "$LOG")" -gt 200 ]; then
   tail -n 100 "$LOG" > "$LOG.tmp" && mv "$LOG.tmp" "$LOG"
@@ -57,7 +71,25 @@ def last_data_change(conn):
     return None
 
 
+def snapshot(path):
+    """(row counts, data_changed_at) of the copy at `path`, or None if it
+    cannot be read. Used to tell whether this run changed anything."""
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            counts = {t: conn.execute(f'SELECT COUNT(*) FROM "{t}"').fetchone()[0]
+                      for t in sorted(KEEP)}
+            changed = conn.execute(
+                "SELECT data_changed_at FROM sync_meta").fetchone()[0]
+        finally:
+            conn.close()
+        return counts, changed
+    except Exception:
+        return None
+
+
 try:
+    previous = snapshot(dest_path)
     if os.path.exists(tmp_path):
         os.remove(tmp_path)
 
@@ -97,7 +129,9 @@ try:
     dest.close()
     tmp.close()
     os.remove(tmp_path)
-    print(f"{stamp} OK {counts}")
+    # Log only a copy that differs from the last one (see header).
+    if previous != (counts, data_changed_at):
+        print(f"{stamp} OK {counts}")
 except Exception as e:
     print(f"{stamp} FAIL {type(e).__name__}: {e}")
     sys.exit(1)

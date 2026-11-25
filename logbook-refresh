@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# logbook-refresh: force the Grist -> Metabase sync now and say what happened.
+#
+# The cron job already runs sync-grist.sh every minute; this is for when a
+# minute is too long, or to see for yourself that the copy is current. It
+# runs the same script (read-only toward Grist) and prints one line:
+#
+#   ✓ Metabase synced 20:45:10 EST — 821 flights · 45 trips · 137 duty
+#     periods · Grist last changed 20:28 (17 min ago)
+#
+# On failure it prints ✗ and the reason, and exits non-zero. sync-grist.sh
+# on its own reports failure only in the log, which is right for cron and
+# useless at a prompt.
+#
+# Installed on PATH as a symlink: ~/.local/bin/logbook-refresh -> this file.
+set -uo pipefail
+
+HERE="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+LOG="/srv/appdata/metabase/sync.log"
+DB="/srv/appdata/metabase/db/logbook.db"
+
+started_stamp="$(date '+%Y-%m-%d %H:%M:%S')"
+started_epoch="$(date +%s)"
+
+if ! "$HERE/sync-grist.sh"; then
+  # The sync logs "<stamp> FAIL <reason>"; show the one from this run.
+  reason="$(awk -v s="$started_stamp" 'substr($0, 1, 19) >= s && / FAIL /' "$LOG" 2>/dev/null | tail -n 1 | cut -d' ' -f4-)"
+  echo "✗ Metabase sync FAILED — ${reason:-no reason logged; see any error above and $LOG}" >&2
+  exit 1
+fi
+
+python3 - "$DB" "$started_epoch" <<'PYEOF'
+import sqlite3, sys, time
+
+db, started = sys.argv[1], int(sys.argv[2])
+
+
+def age(seconds):
+    if seconds < 60:
+        return "just now"
+    if seconds < 3600:
+        return f"{seconds // 60} min ago"
+    if seconds < 86400:
+        return f"{seconds // 3600} h ago"
+    return f"{seconds // 86400} d ago"
+
+
+try:
+    conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    synced, changed = conn.execute(
+        "SELECT synced_at, data_changed_at FROM sync_meta").fetchone()
+    n = {t: conn.execute(f'SELECT COUNT(*) FROM "{t}"').fetchone()[0]
+         for t in ("Flights", "Trips", "Duty_Periods")}
+    conn.close()
+except Exception as e:
+    print(f"✗ Synced, but the copy could not be read back — {type(e).__name__}: {e}",
+          file=sys.stderr)
+    sys.exit(1)
+
+# The sync said OK; make sure the copy Metabase reads is really this run's.
+if synced < started:
+    print("✗ Metabase copy was NOT updated — its sync stamp is "
+          + time.strftime("%H:%M:%S %Z", time.localtime(synced)), file=sys.stderr)
+    sys.exit(1)
+
+line = (f"✓ Metabase synced {time.strftime('%H:%M:%S %Z', time.localtime(synced))}"
+        f" — {n['Flights']} flights · {n['Trips']} trips · {n['Duty_Periods']} duty periods")
+if changed:
+    then, now = time.localtime(changed), time.localtime()
+    fmt = "%H:%M" if then[:3] == now[:3] else "%d %b %H:%M"
+    line += (f" · Grist last changed {time.strftime(fmt, then)}"
+             f" ({age(int(time.time()) - changed)})")
+print(line)
+PYEOF
